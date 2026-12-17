@@ -1,0 +1,93 @@
+"""Train and compare tabular Flappy Bird agents without opening a window."""
+
+import argparse
+import csv
+from pathlib import Path
+from statistics import mean
+
+import helper
+from student_tasks.q_learning import QLearning
+from student_tasks.sarsa import SARSA
+
+MODELS = Path(__file__).resolve().parent / "models"
+STEP_LIMIT = 12_000
+
+
+def evaluate(q_table, seeds):
+    """Run a greedy episode for each seed with the game's WAIT tie break."""
+    scores = []
+    for seed in seeds:
+        env = helper.create_env(seed)
+        state = helper.reset_game(env)
+        while True:
+            q_wait, q_jump = q_table.get(state, (0, 0))
+            action = int(q_jump > q_wait)
+            state, _, done, info = helper.step_game(env, action)
+            if done:
+                break
+        scores.append(info["score"])
+    return scores
+
+
+def train(agent, episodes, seed):
+    env = helper.create_env(seed)
+    on_policy = isinstance(agent, SARSA)
+    scores = []
+    best_score = 0
+    for episode in range(1, episodes + 1):
+        state = helper.reset_game(env)
+        action = agent.choose_action(state)
+        for _ in range(STEP_LIMIT):
+            next_state, reward, done, info = helper.step_game(env, action)
+            if on_policy:
+                next_action = None if done else agent.choose_action(next_state)
+                agent.update(state, action, reward, next_state, next_action, done)
+            else:
+                agent.update(state, action, reward, next_state, done)
+                next_action = None if done else agent.choose_action(next_state)
+            if done:
+                break
+            state, action = next_state, next_action
+        score = info["score"]
+        scores.append(score)
+        best_score = max(best_score, score)
+        agent.decay_exploration()
+        if episode % 1000 == 0 or episode == episodes:
+            helper.print_progress(episode, episodes, mean(scores[-100:]), best_score,
+                                  agent.epsilon, len(agent.q_table))
+    return scores
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--episodes", type=int, default=20000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--history", type=Path, help="Optional training scores CSV")
+    args = parser.parse_args()
+    if args.episodes < 1:
+        parser.error("--episodes must be positive")
+
+    seeds = range(1001, 1011)
+    baseline, _ = helper.load_model(MODELS / "Beat_this.pkl")
+    scores = evaluate(baseline, seeds)
+    print(f"Baseline: {scores}, mean={mean(scores):.2f}", flush=True)
+    history = {}
+    for cls, name, filename, alpha, gamma in (
+        (QLearning, "Q-Learning", "q_learning.pkl", 0.1, 0.99),
+        (SARSA, "SARSA", "sarsa.pkl", 0.1, 0.99),
+    ):
+        print(f"Training {name}", flush=True)
+        agent = cls(alpha, gamma, decay=0.999, min_epsilon=0.001, seed=args.seed)
+        history[name] = train(agent, args.episodes, args.seed)
+        helper.save_model(agent.q_table, MODELS / filename, name)
+        scores = evaluate(agent.q_table, seeds)
+        print(f"{name}: {scores}, mean={mean(scores):.2f}", flush=True)
+    if args.history:
+        with args.history.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["Episode", *history])
+            writer.writerows((i, *scores) for i, scores in enumerate(zip(*history.values()), 1))
+
+
+if __name__ == "__main__":
+    main()
